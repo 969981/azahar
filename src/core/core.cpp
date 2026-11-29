@@ -39,6 +39,7 @@
 #include "core/hle/kernel/ipc_debugger/recorder.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/process.h"
+#include "core/hle/kernel/shared_page.h"
 #include "core/hle/kernel/thread.h"
 #include "core/hle/service/apt/applet_manager.h"
 #include "core/hle/service/apt/apt.h"
@@ -87,6 +88,14 @@ System::System() : movie{*this}, cheat_engine{*this} {
     frame_limiter.SetWaitCallback([this](std::chrono::steady_clock::time_point deadline) {
         ProcessPendingWorkUntil(deadline);
     });
+
+#ifdef ENABLE_GDBSTUB
+    RegisterWork(WorkPoint::CpuSlice | WorkPoint::FrameLimiterWait, [this] {
+        if (GDBStub::IsServerEnabled()) {
+            GDBStub::HandlePackets(*this);
+        }
+    });
+#endif
 }
 
 System::~System() = default;
@@ -130,7 +139,7 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
     }
 #endif
 
-    ProcessPendingWork();
+    ProcessPendingWork(WorkPoint::CpuSlice);
 
     Signal signal{Signal::None};
     u32 param{};
@@ -315,28 +324,27 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
     return status;
 }
 
-void System::ProcessPendingWork() {
-    // Processes work that needs to run on the emulation thread. This function is called from
-    // two places, the RunLoop slice and during the frame limiter wait period.
-    // To wake up the frame limiter so that it processes more work, other threads must call
-    // NotifyPendingWork.
+u32 System::RegisterWork(WorkPoint points, std::function<void()> callback) {
+    const u32 id = next_work_id++;
+    registered_work.push_back({id, points, std::move(callback)});
+    return id;
+}
 
-#ifdef ENABLE_GDBSTUB
-    if (GDBStub::IsServerEnabled()) {
-        GDBStub::HandlePackets(*this);
-    }
-#endif
+void System::UnregisterWork(u32 id) {
+    std::erase_if(registered_work, [id](const RegisteredWork& work) { return work.id == id; });
+}
 
-#ifdef ENABLE_SCRIPTING
-    if (rpc_server) {
-        rpc_server->ProcessCoreRequests();
+void System::ProcessPendingWork(WorkPoint point) {
+    for (const auto& work : registered_work) {
+        if (True(work.points & point)) {
+            work.callback();
+        }
     }
-#endif
 }
 
 void System::ProcessPendingWorkUntil(std::chrono::steady_clock::time_point deadline) {
     do {
-        ProcessPendingWork();
+        ProcessPendingWork(WorkPoint::FrameLimiterWait);
     } while (pending_work_event.WaitUntil(deadline));
 }
 
@@ -657,7 +665,8 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
         dsp_core = std::make_unique<AudioCore::DspHle>(*this);
     } else {
         const bool multithread = audio_emulation == Settings::AudioEmulation::LLEMultithreaded;
-        dsp_core = std::make_unique<AudioCore::DspLle>(*this, multithread);
+        dsp_core = std::make_unique<AudioCore::DspLle>(
+            *this, multithread, Settings::values.enable_dsp_lle_jit.GetValue());
     }
 
     dsp_core->SetSink(Settings::values.output_type.GetValue(),
@@ -896,6 +905,8 @@ void System::ApplySettings() {
         dsp_core->SetSink(Settings::values.output_type.GetValue(),
                           Settings::values.output_device.GetValue());
         dsp_core->EnableStretching(Settings::values.enable_audio_stretching.GetValue());
+        kernel->GetSharedPageHandler().SetHeadphonesConnected(
+            Settings::values.simulate_headphones_plugged.GetValue());
 
         auto hid = Service::HID::GetModule(*this);
         if (hid) {
