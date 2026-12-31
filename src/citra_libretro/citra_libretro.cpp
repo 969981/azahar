@@ -44,12 +44,15 @@
 #include "common/logging/filter.h"
 #include "common/settings.h"
 #include "common/string_util.h"
+#include "core/cheats/cheats.h"
+#include "core/cheats/gateway_cheat.h"
 #include "core/core.h"
 #include "core/frontend/applets/default_applets.h"
 #include "core/frontend/image_interface.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/memory.h"
 #include "core/hle/kernel/process.h"
+#include "core/hle/service/cfg/cfg.h"
 #include "core/loader/loader.h"
 #include "core/memory.h"
 
@@ -457,6 +460,15 @@ static void setup_memory_maps() {
     }
 }
 
+static void ApplySystemLanguage() {
+    const auto cfg = Service::CFG::GetModule(Core::System::GetInstance());
+    cfg->SetSystemLanguage(LibRetro::settings.language_value);
+    cfg->UpdateConfigNANDSavegame();
+
+    // Read back the system language so that with automatic region selection it is precalculated.
+    (void)cfg->GetSystemLanguage();
+}
+
 static bool do_load_game() {
     const Core::System::ResultStatus load_result{
         Core::System::GetInstance().Load(*emu_instance->emu_window, LibRetro::settings.file_path)};
@@ -492,6 +504,8 @@ static bool do_load_game() {
             ("Unknown error: " + std::to_string(static_cast<int>(load_result))).c_str());
         return false;
     }
+
+    ApplySystemLanguage();
 
     u64 program_id{};
     Core::System::GetInstance().GetAppLoader().ReadProgramId(program_id);
@@ -842,6 +856,19 @@ size_t retro_get_memory_size(unsigned id) {
     return 0;
 }
 
-void retro_cheat_reset() {}
+void retro_cheat_reset() {
+    Core::System::GetInstance().CheatEngine().ReloadCheatFile();
+}
 
-void retro_cheat_set(unsigned index, bool enabled, const char* code) {}
+void retro_cheat_set(unsigned index, bool enabled, const char* code) {
+    if (!code) {
+        return;
+    }
+
+    const Cheats::GatewayCheat wanted("", Common::ReplaceAll(code, "+", "\n"), "");
+    for (const auto& cheat : Core::System::GetInstance().CheatEngine().GetCheats()) {
+        if (cheat->GetCode() == wanted.GetCode()) {
+            cheat->SetEnabled(enabled);
+        }
+    }
+}
